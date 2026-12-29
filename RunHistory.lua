@@ -4,7 +4,7 @@
 -- Home: https://github.com/devon-monzo/RunStats-IronmonExtension. This file's name is the extension's key: keep it.
 local function RunHistory()
 	local self = {}
-	self.version = "2.0"
+	self.version = "2.1"
 	self.name = "Run History"
 	self.author = "devon-monzo"
 	self.github = "devon-monzo/RunStats-IronmonExtension"
@@ -15,11 +15,13 @@ local function RunHistory()
 		"HP", "Atk", "Def", "SpA", "SpD", "Spe", "Moves", "Team", "Minutes",
 		-- Since 2.0. New columns always go at the end: older lines simply don't have them.
 		"Started", "Seconds", "Cause", "CauseHow", "Turns", "FoeHP", "FoeLeft", "HealsLeft", "Starter", "Ball", "Forms", "Types", "BST", "Ability", "Item",
-		"Splits", "Places", "BattleSeconds", "MovesUsed", "KOs", "CloseCalls", "Steps", "Healed", "WildBattles", "TrainerBattles", "Caught", "Shopped" }
+		"Splits", "Places", "BattleSeconds", "MovesUsed", "KOs", "CloseCalls", "Steps", "Healed", "WildBattles", "TrainerBattles", "Caught", "Shopped",
+		"RunId" } -- since 2.1
 	local BATTLE_COLUMNS = { "Date", "Profile", "Run", "Second", "Place", "Foe", "FoeTeam", "Result", "Turns", "Seconds", "Pokemon", "Level",
-		"HPBefore", "HPAfter", "HPMax", "KOs", "Cause", "CauseHow" }
+		"HPBefore", "HPAfter", "HPMax", "KOs", "Cause", "CauseHow", "RunId" }
 	local run = {}          -- what is known about the current run, by column name
 	local tracking = false  -- false if the loaded game isn't the active profile's
+	local runId = ""        -- which game this is: the attempts counter can be set back, so its numbers can come twice
 	local over = false      -- the run was lost or won: keep it as it was at that moment
 	local foe = nil         -- who the current or last battle was against
 	local stage = nil       -- "Elite Four 1" to "Elite Four 4" or "Champion" if that is who it was
@@ -41,6 +43,12 @@ local function RunHistory()
 	local function currentRunFile() return FileManager.prependDir(profileName() .. " Current Run.txt") end
 	local function pokemonName(id) return PokemonData.Pokemon[id] and PokemonData.Pokemon[id].name or "Unknown" end
 
+	-- Every randomized game has its own hash. The letter in front keeps Excel from reading it as a number.
+	local function findRunId()
+		local hash = (GameSettings.getRomHash() or ""):gsub("^%w+:", "")
+		return hash ~= "" and "R" .. hash:sub(1, 12):upper() or ""
+	end
+
 	local function loadCurrentRun()
 		local found = {}
 		local file = io.open(currentRunFile(), "r")
@@ -51,7 +59,10 @@ local function RunHistory()
 			end
 			file:close()
 		end
-		return found.Run == tostring(Main.currentSeed) and found or {}
+		-- Before 2.1 there was only the number to go by
+		local same = found.RunId == runId
+		if (found.RunId or "") == "" then same = found.Run == tostring(Main.currentSeed) end
+		return same and found or {}
 	end
 
 	local function saveCurrentRun()
@@ -133,7 +144,7 @@ local function RunHistory()
 		writeLostFight()
 		run.Date = os.date("%Y-%m-%d %H:%M")
 		run.Profile = profileName()
-		run.Run = Main.currentSeed
+		run.Run, run.RunId = Main.currentSeed, runId
 		if not run.Result or run.Result == "" then run.Result = "Quit" end
 		if addLine("Run History.csv", COLUMNS, run) then os.remove(currentRunFile()) end
 	end
@@ -173,9 +184,16 @@ local function RunHistory()
 		local steady = progress == lastProgress
 		lastProgress = progress
 		if not steady then return end
-		-- Another trainer id is another game, such as a save state of an older run: don't mix their progress
+		-- Another trainer id: the same game was started again from the beginning. The time and battles so far still count
+		-- (the tracker's play time goes on too), the badges don't.
 		if run.SaveId ~= saveId then
-			if run.SaveId then run.Splits, run.Places, run.BattleSeconds, run.MovesUsed, run.KOs, run.CloseCalls, run.Forms = nil, nil, nil, nil, nil, nil, nil end
+			if run.SaveId then
+				local kept = {}
+				for _, item in ipairs(readList(run.Splits)) do
+					if not item.name:find("^Badge ") and not item.name:find("^Elite Four ") then kept[#kept + 1] = string.format("%s=%d", item.name, item.n) end
+				end
+				run.Splits = table.concat(kept, "; ")
+			end
 			run.SaveId, run.Badges, run.EliteFour, run.Dungeons = saveId, nil, nil, nil
 		end
 		-- Without an earlier reading there is no telling when these were won
@@ -331,7 +349,7 @@ local function RunHistory()
 		if not fight or fight.saved or not fight.Foe then return end
 		fight.saved = true
 		local lead = TrackerAPI.getPlayerPokemon(1) or {}
-		fight.Date, fight.Profile, fight.Run = os.date("%Y-%m-%d %H:%M"), profileName(), Main.currentSeed
+		fight.Date, fight.Profile, fight.Run, fight.RunId = os.date("%Y-%m-%d %H:%M"), profileName(), Main.currentSeed, runId
 		fight.Result = result
 		fight.Seconds = playtime() - fight.Second
 		fight.Pokemon, fight.Level = pokemonName(lead.pokemonID), lead.level
@@ -739,6 +757,7 @@ local function RunHistory()
 	function self.startup()
 		local rom = (GameSettings.getRomName() or ""):gsub("_", " ")
 		tracking = rom == (profileName() .. " " .. FileManager.PostFixes.AUTORANDOMIZED):gsub("_", " ")
+		runId = findRunId()
 		run = loadCurrentRun()
 		over = run.Result == "Lost" or run.Result == "Won"
 		addButtons()
@@ -800,7 +819,7 @@ local function RunHistory()
 			end
 		end
 
-		run.Profile, run.Run = profileName(), Main.currentSeed
+		run.Profile, run.Run, run.RunId = profileName(), Main.currentSeed, runId
 		run.Pokemon, run.Level = pokemonName(lead.pokemonID), lead.level
 		-- Every Pokemon that was in front: evolutions, or a switch to another one
 		if not ("; " .. (run.Forms or "") .. "; "):find("; " .. run.Pokemon .. "; ", 1, true) then
