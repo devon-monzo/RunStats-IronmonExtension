@@ -1,0 +1,4 @@
+# Exact bytes everywhere
+* -text
+# Not in the download: the tracker copies everything in it to the extensions folder
+screenshots export-ignore
