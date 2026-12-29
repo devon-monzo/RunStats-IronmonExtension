@@ -18,6 +18,7 @@ To update, open the extension in that list and press **Check for Updates**.
 
 - **Gear icon → Run stats**, or **Stats** on the game over screen. L and R turn the pages.
 - A run is saved when you press the tracker's **New Run**. It only follows games made by New Run from a settings file (`.rnqs`); ready-made ROMs from a folder are not recorded.
+- If you go back in the game (closed without saving, a save state, "Retry the battle"), the run's progress goes back too: badges, knockouts, moves used. The time you spent still counts, and the battles you undid stay in `Battle History.csv`, marked `Undone`.
 - Setting the attempts counter back is fine: runs are told apart by their game (`RunId` in both files), not by their number.
 - Stats are kept per settings file. Runs from before you installed this can't be added.
 

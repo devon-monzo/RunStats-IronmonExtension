@@ -4,7 +4,7 @@
 -- Home: https://github.com/devon-monzo/RunStats-IronmonExtension. This file's name is the extension's key: keep it.
 local function RunHistory()
 	local self = {}
-	self.version = "2.1"
+	self.version = "2.2"
 	self.name = "Run History"
 	self.author = "devon-monzo"
 	self.github = "devon-monzo/RunStats-IronmonExtension"
@@ -18,7 +18,8 @@ local function RunHistory()
 		"Splits", "Places", "BattleSeconds", "MovesUsed", "KOs", "CloseCalls", "Steps", "Healed", "WildBattles", "TrainerBattles", "Caught", "Shopped",
 		"RunId" } -- since 2.1
 	local BATTLE_COLUMNS = { "Date", "Profile", "Run", "Second", "Place", "Foe", "FoeTeam", "Result", "Turns", "Seconds", "Pokemon", "Level",
-		"HPBefore", "HPAfter", "HPMax", "KOs", "Cause", "CauseHow", "RunId" }
+		"HPBefore", "HPAfter", "HPMax", "KOs", "Cause", "CauseHow", "RunId",
+		"Clock", "Undone" } -- since 2.2
 	local run = {}          -- what is known about the current run, by column name
 	local tracking = false  -- false if the loaded game isn't the active profile's
 	local runId = ""        -- which game this is: the attempts counter can be set back, so its numbers can come twice
@@ -28,6 +29,10 @@ local function RunHistory()
 	local savedKey = nil
 	local lastProgress = nil -- the previous reading of the progress, to compare with the next one
 	local updates = 0
+	local extraTime = 0      -- play time the tracker itself has forgotten
+	local lastClock = nil    -- the game's own clock at the previous reading
+	local checkpoints = {}   -- the progress after every battle and change, oldest first: { clock, column = value }
+	local PROGRESS = { "Badges", "EliteFour", "Splits", "KOs", "MovesUsed", "CloseCalls", "Forms", "Dungeons" }
 	local lastTime = nil     -- the play time at the previous update
 	local fight = nil        -- the current battle, for Battle History.csv
 	local message = nil      -- the last message in the battle that says why a Pokemon loses HP
@@ -35,6 +40,7 @@ local function RunHistory()
 	local lastScript, lastHP = nil, {}
 	local lostFrames = nil   -- counts the frames since the battle was lost
 	local writeLostFight
+	local replaceFile
 
 	local function profileName()
 		return FileManager.extractFileNameFromPath(Options.FILES["Settings File"] or "") or ""
@@ -69,7 +75,7 @@ local function RunHistory()
 		local file = io.open(currentRunFile(), "w")
 		if not file then return end
 		for _, c in ipairs(COLUMNS) do file:write(c, "=", tostring(run[c] or ""), "\n") end
-		file:write("SaveId=", tostring(run.SaveId or ""), "\n")
+		file:write("SaveId=", tostring(run.SaveId or ""), "\n", "Clock=", tostring(run.Clock or ""), "\n")
 		file:close()
 	end
 
@@ -89,7 +95,12 @@ local function RunHistory()
 		for i, item in ipairs(list) do parts[i] = string.format("%s=%d", item.name, item.n) end
 		run[column] = table.concat(parts, "; ")
 	end
-	local function playtime() return Tracker.Data.playtime or 0 end
+	local function playtime() return (Tracker.Data.playtime or 0) + extraTime end
+	-- The play time in the save itself, in seconds. It goes back when you do: an unsaved game, a save state, "Retry the battle"
+	local function gameClock()
+		local save = Utils.getSaveBlock2Addr()
+		return Memory.readword(save + 0xE) * 3600 + Memory.readbyte(save + 0x10) * 60 + Memory.readbyte(save + 0x11)
+	end
 	-- When something was reached for the first time, in seconds of play time
 	local function reached(name)
 		for _, item in ipairs(readList(run.Splits)) do
@@ -104,6 +115,20 @@ local function RunHistory()
 		return (text:gsub("[\128-\255]", function(c) return utf8.char(c:byte()) end))
 	end
 
+	-- Writes a new file first, so that nothing is lost if this goes wrong halfway. True if it worked.
+	function replaceFile(path, text)
+		local new, old = path .. ".new", path .. ".old"
+		local file = io.open(new, "w")
+		if not file then return false end
+		local written = file:write(text)
+		if not file:close() or not written then os.remove(new) return false end
+		os.remove(old)
+		if not os.rename(path, old) then os.remove(new) return false end
+		if not os.rename(new, path) then os.rename(old, path) return false end
+		os.remove(old)
+		return true
+	end
+
 	-- A file from an older version has fewer columns: give it the new header line. The lines themselves stay as they are.
 	local function updateHeader(path, columns)
 		local file = io.open(path, "r")
@@ -113,14 +138,85 @@ local function RunHistory()
 		if header == wanted or wanted:sub(1, #header + 1) ~= header .. "," then file:close() return end
 		local lines = file:read("a")
 		file:close()
-		local new, old = path .. ".new", path .. ".old"
-		file = io.open(new, "w")
+		replaceFile(path, "\239\187\191" .. wanted .. "\n" .. lines)
+	end
+
+	---------------------------------------- Going back ----------------------------------------
+	-- When the game goes back to an earlier point, so does the run's progress. The time spent stays: it was spent.
+	local function checkpointFile() return FileManager.prependDir(profileName() .. " Checkpoints.txt") end
+
+	local function checkpointLine(point)
+		local values = { point.clock }
+		for i, c in ipairs(PROGRESS) do values[i + 1] = tostring(point[c] or "") end
+		return table.concat(values, "\t") .. "\n"
+	end
+
+	local function writeCheckpoints()
+		local file = io.open(checkpointFile(), "w")
 		if not file then return end
-		local written = file:write("\239\187\191", wanted, "\n", lines)
-		if not file:close() or not written then os.remove(new) return end
-		os.remove(old)
-		if not os.rename(path, old) then os.remove(new) return end
-		if os.rename(new, path) then os.remove(old) else os.rename(old, path) end
+		file:write(runId, "\n")
+		for _, point in ipairs(checkpoints) do file:write(checkpointLine(point)) end
+		file:close()
+	end
+
+	local function loadCheckpoints()
+		local file = io.open(checkpointFile(), "r")
+		if not file then return end
+		if (file:read("l") or ""):gsub("\r$", "") == runId then
+			for line in file:lines() do
+				local values = {}
+				for value in (line:gsub("\r$", "") .. "\t"):gmatch("([^\t]*)\t") do values[#values + 1] = value end
+				local point = { clock = tonumber(values[1]) }
+				for i, c in ipairs(PROGRESS) do point[c] = values[i + 1] end
+				if point.clock and #values == #PROGRESS + 1 then checkpoints[#checkpoints + 1] = point end
+			end
+		end
+		file:close()
+	end
+
+	local function addCheckpoint(clock, always)
+		local point, last = { clock = clock }, checkpoints[#checkpoints]
+		local changed = not last or (always and last.clock < clock)
+		for _, c in ipairs(PROGRESS) do
+			point[c] = tostring(run[c] or "")
+			changed = changed or point[c] ~= last[c]
+		end
+		if not changed then return end
+		checkpoints[#checkpoints + 1] = point
+		if #checkpoints == 1 then writeCheckpoints() return end
+		local file = io.open(checkpointFile(), "a")
+		if file then file:write(checkpointLine(point)) file:close() end
+	end
+
+	-- The battles after this moment didn't happen any more. Their lines end with "RunId","Clock","Undone".
+	local function undoBattles(clock)
+		local path = FileManager.prependDir("Battle History.csv")
+		local file = io.open(path, "r")
+		if not file then return end
+		local text = file:read("a")
+		file:close()
+		local found = false
+		text = text:gsub('"' .. runId .. '","(%d+)",""(\r?\n)', function(at, lineEnd)
+			if tonumber(at) <= clock then return end
+			found = true
+			return string.format('"%s","%s","Yes"%s', runId, at, lineEnd)
+		end)
+		if found and not replaceFile(path, text) then print("> Run History: couldn't mark the undone battles. Is Battle History.csv open in another program?") end
+	end
+
+	-- To the last checkpoint that isn't later than this moment; -1 is a new game, from before you had a Pokemon
+	local function goBack(clock)
+		writeLostFight()
+		while checkpoints[#checkpoints] and checkpoints[#checkpoints].clock > clock do table.remove(checkpoints) end
+		writeCheckpoints()
+		undoBattles(clock)
+		local point = checkpoints[#checkpoints] or { Splits = clock >= 0 and (run.Splits or ""):match("Pokemon=%d+") or nil }
+		for _, c in ipairs(PROGRESS) do run[c] = point[c] end
+		run.Trainers, updates = nil, 0 -- count them again right away
+		if clock < 0 then
+			run.Starter, run.Forms = run.Pokemon, run.Pokemon
+			reached("Pokemon")
+		end
 	end
 
 	local function addLine(fileName, columns, row)
@@ -146,7 +242,10 @@ local function RunHistory()
 		run.Profile = profileName()
 		run.Run, run.RunId = Main.currentSeed, runId
 		if not run.Result or run.Result == "" then run.Result = "Quit" end
-		if addLine("Run History.csv", COLUMNS, run) then os.remove(currentRunFile()) end
+		if addLine("Run History.csv", COLUMNS, run) then
+			os.remove(currentRunFile())
+			os.remove(checkpointFile())
+		end
 	end
 
 	-- The Elite Four in order, then the champion, as lists of trainer ids
@@ -181,21 +280,14 @@ local function RunHistory()
 		local eliteFour = eliteFourBeaten(badges)
 		local saveId = tostring(Memory.readdword(Utils.getSaveBlock2Addr() + 0xA)) -- the player's trainer id
 		local progress = table.concat({ saveId, badges, eliteFour }, "|")
-		local steady = progress == lastProgress
-		lastProgress = progress
+		local clock = gameClock()
+		local steady = progress == lastProgress and lastClock and clock >= lastClock and clock - lastClock <= 3
+		lastProgress, lastClock = progress, clock
 		if not steady then return end
-		-- Another trainer id: the same game was started again from the beginning. The time and battles so far still count
-		-- (the tracker's play time goes on too), the badges don't.
-		if run.SaveId ~= saveId then
-			if run.SaveId then
-				local kept = {}
-				for _, item in ipairs(readList(run.Splits)) do
-					if not item.name:find("^Badge ") and not item.name:find("^Elite Four ") then kept[#kept + 1] = string.format("%s=%d", item.name, item.n) end
-				end
-				run.Splits = table.concat(kept, "; ")
-			end
-			run.SaveId, run.Badges, run.EliteFour, run.Dungeons = saveId, nil, nil, nil
-		end
+		-- Another trainer id: the same game was started again from the beginning
+		if run.SaveId and run.SaveId ~= saveId then goBack(-1)
+		elseif clock < math.max(tonumber(run.Clock) or 0, checkpoints[1] and checkpoints[#checkpoints].clock or 0) then goBack(clock) end
+		run.SaveId, run.Clock = saveId, clock
 		-- Without an earlier reading there is no telling when these were won
 		local hadBadges, hadEliteFour = tonumber(run.Badges), tonumber(run.EliteFour)
 		for i = (hadBadges or badges) + 1, badges do reached("Badge " .. i) end
@@ -203,6 +295,7 @@ local function RunHistory()
 		run.Badges = math.max(badges, hadBadges or 0)
 		-- The game forgets who was beaten when you leave the Elite Four, so keep the furthest
 		run.EliteFour = math.max(eliteFour, hadEliteFour or 0)
+		if not checkpoints[1] or not Battle.inActiveBattle() then addCheckpoint(clock) end -- endFight does the battles
 	end
 
 	-- "Rival 1", "Roxanne" and so on, or nil for an ordinary trainer. The randomizer gives everyone a new name every run.
@@ -353,19 +446,25 @@ local function RunHistory()
 		fight.Result = result
 		fight.Seconds = playtime() - fight.Second
 		fight.Pokemon, fight.Level = pokemonName(lead.pokemonID), lead.level
-		fight.HPAfter, fight.HPMax = lead.curHP, (lead.stats or {}).hp
-		fight.KOs = Memory.readbyte(GameSettings.gBattleResults + 1) -- opponentFaintCounter
+		fight.HPAfter, fight.HPMax = fight.HPAfter or lead.curHP, (lead.stats or {}).hp
+		fight.KOs = math.max(Memory.readbyte(GameSettings.gBattleResults + 1), fight.KOs or 0) -- opponentFaintCounter
+		fight.Clock = fight.Clock or gameClock()
 		if faint then fight.Cause, fight.CauseHow = faint.Cause, faint.CauseHow end
 		run.KOs = (tonumber(run.KOs) or 0) + fight.KOs
 		if not over and (lead.curHP or 0) > 0 and lead.curHP * 10 <= (fight.HPMax or 0) then run.CloseCalls = (tonumber(run.CloseCalls) or 0) + 1 end
 		addLine("Battle History.csv", BATTLE_COLUMNS, fight)
+		addCheckpoint(fight.Clock, true)
 	end
 
 	function writeLostFight()
-		if lostFrames then lostFrames = nil endFight("Lost") end
+		if not lostFrames then return end
+		lostFrames = nil
+		endFight("Lost")
+		saveCurrentRun()
 	end
 
 	function self.afterBattleBegins()
+		writeLostFight()
 		if tracking then newFight() end
 	end
 	function self.afterBattleEnds()
@@ -392,7 +491,7 @@ local function RunHistory()
 			fight.Foe, fight.Place, fight.HPBefore = foe, place, lead.curHP
 			fight.FoeTeam = foeTeam()
 		end
-		fight.Turns = Battle.turnCount + 1
+		fight.Turns, fight.Clock = Battle.turnCount + 1, gameClock()
 		fight.enemy = enemy
 	end
 
@@ -400,6 +499,9 @@ local function RunHistory()
 	local function lastMoments()
 		if fight then
 			run.Turns = fight.Turns
+			-- "Retry the battle" can come before this battle is written down
+			fight.HPAfter = (TrackerAPI.getPlayerPokemon(1) or {}).curHP
+			fight.KOs = Memory.readbyte(GameSettings.gBattleResults + 1)
 			local enemy = fight.enemy
 			local maxHP = enemy and enemy.stats and enemy.stats.hp or 0
 			if maxHP > 0 then run.FoeHP = math.ceil(100 * (enemy.curHP or 0) / maxHP) end
@@ -759,6 +861,7 @@ local function RunHistory()
 		tracking = rom == (profileName() .. " " .. FileManager.PostFixes.AUTORANDOMIZED):gsub("_", " ")
 		runId = findRunId()
 		run = loadCurrentRun()
+		if run.Run then loadCheckpoints() end
 		over = run.Result == "Lost" or run.Result == "Won"
 		addButtons()
 		-- Kept on Main, because the tracker loads this file again for every new game
@@ -786,9 +889,12 @@ local function RunHistory()
 
 		local fighting = Battle.inActiveBattle()
 		local status = GameOverScreen.status
+		-- The tracker saves its play time every few minutes, so after a crash it starts a little too low
+		if updates == 0 and (tonumber(run.Seconds) or 0) > playtime() then extraTime = extraTime + tonumber(run.Seconds) - playtime() end
 		if over then
-			-- Only a new battle after "continue" or "retry" means the run really goes on
-			if run.Result == "Won" or status ~= GameOverScreen.Statuses.STILL_PLAYING or not fighting or hasLost() then return end
+			-- Only a new battle after "continue" or "retry", or an earlier save, means the run really goes on
+			local goesOn = fighting or gameClock() < (tonumber(run.Clock) or 0)
+			if run.Result == "Won" or status ~= GameOverScreen.Statuses.STILL_PLAYING or not goesOn or hasLost() then return end
 			over, run.Result, run.BeatenBy, run.Stage = false, nil, nil, nil
 			run.Cause, run.CauseHow, run.Turns, run.FoeHP, run.FoeLeft = nil, nil, nil, nil, nil
 		end
