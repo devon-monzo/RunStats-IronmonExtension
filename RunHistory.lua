@@ -1,7 +1,7 @@
 -- Ironmon Tracker extension: keeps a line about every run in "Run History.csv" and about every battle in "Battle History.csv"
 -- (in the tracker folder), and shows the stats in the tracker: gear icon -> Run stats.
 -- A run's line is written when New Run has made the next game.
--- Home: https://github.com/devon-monzo/RunStats-IronmonExtension (the Ironmon Kit has a copy). This file's name is the extension's key: keep it.
+-- Home: https://github.com/devon-monzo/RunStats-IronmonExtension. This file's name is the extension's key: keep it.
 local function RunHistory()
 	local self = {}
 	self.version = "2.0"
@@ -470,7 +470,7 @@ local function RunHistory()
 		return list
 	end
 
-	-- How far a run got (8 badges, the Elite Four, winning) and to whom it was lost. The Manager's ShowStats does the same.
+	-- How far a run got (8 badges, the Elite Four, winning) and to whom it was lost.
 	local function study(row)
 		local r = { row = row, far = row.Result == "Won" and 13 or num(row.Badges) + num(row.EliteFour) }
 		r.seconds = num(row.Seconds) > 0 and num(row.Seconds) or num(row.Minutes) * 60
